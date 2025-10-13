@@ -22,13 +22,13 @@ Env (optional):
 Swagger UI: http://localhost:8080/docs
 """
 from __future__ import annotations
+from typing import Any, List, Optional
 
 import json
 import os
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
-from typing import Any, Optional
 
 from fastapi import FastAPI, Depends, HTTPException, Request, UploadFile, File, Form
 from fastapi.middleware.cors import CORSMiddleware
@@ -119,6 +119,23 @@ class FailPayload(BaseModel):
 
 class HeartbeatPayload(BaseModel):
     extend_seconds: int = Field(LEASE_SECONDS, ge=30, le=24*3600)
+
+class QueuedJob(BaseModel):
+    job_id: str
+    user_id: Optional[str]
+    status: str
+    created_at: datetime
+    assigned_worker_id: Optional[str] = None
+    lease_expires_at: Optional[datetime] = None
+    project: dict[str, Any]
+
+class JobLite(BaseModel):
+    job_id: str
+    status: str
+    user_id: Optional[str]
+    created_at: datetime
+    result_url: Optional[str] = None
+    fail_reason: Optional[str] = None
 
 # =========================
 # App & middleware
@@ -364,6 +381,56 @@ async def get_job(job_id: str, db: Session = Depends(get_db)):
 async def health():
     return {"ok": True, "time": now_utc().isoformat()}
 
+@app.get("/api/v1/jobs/queued", response_model=List[QueuedJob])
+async def list_queued_jobs(
+    request: Request,
+    limit: int = 100,
+    offset: int = 0,
+    user_id: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    require_worker_key(request)  # or relax for debugging
+    q = select(Job).where(Job.status == "queued")
+    if user_id: q = q.where(Job.user_id == user_id)
+    q = q.order_by(Job.created_at.asc()).offset(offset).limit(limit)
+    rows = db.execute(q).scalars().all()
+    return [
+        QueuedJob(
+            job_id=j.id,
+            user_id=j.user_id,
+            status=j.status,
+            created_at=j.created_at,
+            assigned_worker_id=j.assigned_worker_id,
+            lease_expires_at=j.lease_expires_at,
+            project=json.loads(j.project_json),
+        ) for j in rows
+    ]
+
+@app.get("/api/v1/jobs", response_model=List[JobLite])
+async def list_jobs(
+    request: Request,
+    status: Optional[str] = None,
+    user_id: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+    db: Session = Depends(get_db),
+):
+    require_worker_key(request)  # or protect differently
+    q = select(Job)
+    if status: q = q.where(Job.status == status)
+    if user_id: q = q.where(Job.user_id == user_id)
+    q = q.order_by(Job.created_at.desc()).offset(offset).limit(limit)
+    rows = db.execute(q).scalars().all()
+    return [
+        JobLite(
+            job_id=j.id,
+            status=j.status,
+            user_id=j.user_id,
+            created_at=j.created_at,
+            result_url=j.result_url,
+            fail_reason=j.fail_reason,
+        ) for j in rows
+    ]
 
 # =========================
 # Example requirements.txt (put in a separate file in your repo)
@@ -373,6 +440,104 @@ async def health():
 # sqlalchemy==2.*
 # pydantic==2.*
 # python-multipart==0.0.*
+
+# --- Deletions (single & bulk) ---
+
+@app.delete("/api/v1/jobs/{job_id}")
+async def delete_job(
+    job_id: str,
+    request: Request,
+    force: bool = False,
+    db: Session = Depends(get_db),
+):
+    """
+    Delete a single job by ID.
+    - Requires worker key (treat as admin).
+    - If the job is in_progress, refuse unless force=true.
+    - Also removes any saved result file.
+    """
+    require_worker_key(request)
+
+    job: Job | None = db.get(Job, job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="Job not found")
+
+    if job.status == "in_progress" and not force:
+        raise HTTPException(status_code=409, detail="Job is in progress; pass force=true to delete")
+
+    # Best-effort delete of result file
+    if job.result_path and os.path.isfile(job.result_path):
+        try:
+            os.remove(job.result_path)
+        except Exception:
+            pass  # ignore filesystem errors during cleanup
+
+    db.delete(job)
+    db.commit()
+    return {"ok": True, "deleted": job_id}
+
+
+@app.delete("/api/v1/jobs")
+async def delete_jobs(
+    request: Request,
+    status: Optional[str] = None,
+    user_id: Optional[str] = None,
+    older_than_seconds: Optional[int] = None,
+    include_in_progress: bool = False,
+    limit: int = 10_000,
+    db: Session = Depends(get_db),
+):
+    """
+    Bulk delete jobs with optional filters.
+    Query params:
+      - status: filter by job status (queued|in_progress|finished|failed)
+      - user_id: delete only jobs for a particular user
+      - older_than_seconds: only delete jobs older than N seconds
+      - include_in_progress: allow deletion of in-progress jobs
+      - limit: safety cap on how many to delete in one call (default 10k)
+
+    Returns counts and list of deleted job_ids (truncated if very large).
+    """
+    require_worker_key(request)
+
+    q = select(Job)
+    if status:
+        q = q.where(Job.status == status)
+    if user_id:
+        q = q.where(Job.user_id == user_id)
+    if older_than_seconds is not None:
+        cutoff = now_utc() - timedelta(seconds=int(older_than_seconds))
+        q = q.where(Job.created_at < cutoff)
+
+    q = q.order_by(Job.created_at.asc()).limit(limit)
+    rows: list[Job] = db.execute(q).scalars().all()
+
+    deleted_ids: list[str] = []
+    skipped_in_progress = 0
+
+    for j in rows:
+        if j.status == "in_progress" and not include_in_progress:
+            skipped_in_progress += 1
+            continue
+
+        # remove file if present
+        if j.result_path and os.path.isfile(j.result_path):
+            try:
+                os.remove(j.result_path)
+            except Exception:
+                pass
+
+        deleted_ids.append(j.id)
+        db.delete(j)
+
+    db.commit()
+    return {
+        "ok": True,
+        "deleted_count": len(deleted_ids),
+        "skipped_in_progress": skipped_in_progress,
+        "deleted_job_ids": deleted_ids[:500],  # avoid overlong responses
+    }
+
 
 if __name__ == "__main__":
     # For local dev convenience: python backendrender.py

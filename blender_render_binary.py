@@ -49,7 +49,7 @@ RES_W, RES_H = parse_resolution_from_argv(argv)
 USE_CYCLES = True
 DEVICE = "CPU"  # "CPU" or "GPU"
 UNITY_TO_BLENDER_AXES = True  # convert Unity->Blender axes
-FLIP_V = True                  # Unity textures often need V flip
+FLIP_V = False                  # Unity textures often need V flip
 SMOOTH_SHADING = True
 
 # NEW: map Unity intensity to Cycles energy (empirical, tweak as needed)
@@ -189,6 +189,25 @@ def load_scene_binary(path):
                 pbrTexRel = _read_str(f)
                 pbrFlags = _read_u8(f)
 
+
+
+            albedoST = (1.0, 1.0, 0.0, 0.0)
+            pbrST    = (1.0, 1.0, 0.0, 0.0)
+            if version >= 4:
+                albedoST = (_read_f32(f), _read_f32(f), _read_f32(f), _read_f32(f))
+                pbrST    = (_read_f32(f), _read_f32(f), _read_f32(f), _read_f32(f))
+
+            emissiveFlags = 0
+            emCol = (0.0, 0.0, 0.0, 1.0)
+            emStrength = 0.0
+            emTexRel = ""
+
+            if version >= 5:
+                emissiveFlags = _read_u8(f)
+                emCol = (_read_f32(f), _read_f32(f), _read_f32(f), _read_f32(f))
+                emStrength = _read_f32(f)
+                emTexRel = _read_str(f)
+
             quantized = (flags & 1) != 0
             has_uv    = (flags & 2) != 0
             idx32     = (flags & 4) != 0
@@ -263,6 +282,12 @@ def load_scene_binary(path):
                 "smoothness": smoothness,
                 "pbrTexRel": pbrTexRel if pbrTexRel else None,
                 "pbrFlags": pbrFlags,
+                "albedoST": albedoST,
+                "pbrST":    pbrST,
+                "emissiveFlags": emissiveFlags,
+                "emissionColor": emCol,
+                "emissionStrength": emStrength,
+                "emissionTexRel": emTexRel if emTexRel else None,
             })
 
         # ---- Cameras ----
@@ -374,6 +399,21 @@ def build_mesh_item_bin(item, base_dir):
         tex_node = nt.nodes.new("ShaderNodeTexImage")
         tex_node.image = bpy.data.images.load(tex_path)
 
+        # UV input with tiling/offset
+        uv_node = nt.nodes.new("ShaderNodeUVMap")
+        uv_node.from_instancer = False
+        uv_node.uv_map = mesh.uv_layers[0].name if mesh.uv_layers else ""
+
+        map_node = nt.nodes.new("ShaderNodeMapping")
+        map_node.inputs["Scale"].default_value[0] = item.get("albedoST", (1,1,0,0))[0]
+        map_node.inputs["Scale"].default_value[1] = item.get("albedoST", (1,1,0,0))[1]
+        map_node.inputs["Location"].default_value[0] = item.get("albedoST", (1,1,0,0))[2]
+        # Note: Blender’s V is opposite of Unity if you also FLIP_V on UVs.
+        # If you keep FLIP_V=True above, offsets usually look correct.
+        map_node.inputs["Location"].default_value[1] = item.get("albedoST", (1,1,0,0))[3]
+        nt.links.new(uv_node.outputs["UV"], map_node.inputs["Vector"])
+        nt.links.new(map_node.outputs["Vector"], tex_node.inputs["Vector"])
+
         rgb_node = nt.nodes.new("ShaderNodeRGB")
         rgb_node.outputs[0].default_value = (cr, cg, cb, 1.0)
 
@@ -444,7 +484,51 @@ def build_mesh_item_bin(item, base_dir):
     # if "Specular" in bsdf.inputs:
     #     bsdf.inputs["Specular"].default_value = 0.5
 
+    # --- Emission hookup (if any) ---
+    em_flags = int(item.get("emissiveFlags", 0) or 0)
+    if (em_flags & 1) != 0:  # isEmissive
+        er, eg, eb, ea = item.get("emissionColor", (1,1,1,1))
+        estr = float(item.get("emissionStrength", 1.0))
 
+        emit = nt.nodes.new("ShaderNodeEmission")
+        emit.inputs["Color"].default_value = (er, eg, eb, 1.0)
+        emit.inputs["Strength"].default_value = max(0.0, estr)
+
+        # Optional emission texture
+        em_tex_rel = item.get("emissionTexRel", None)
+        used_em_tex = False
+        if em_tex_rel:
+            em_path = em_tex_rel if os.path.isabs(em_tex_rel) else os.path.join(base_dir, em_tex_rel)
+            if os.path.exists(em_path):
+                em_tex = nt.nodes.new("ShaderNodeTexImage")
+                em_tex.image = bpy.data.images.load(em_path)
+
+                # if you want tiling later, insert Mapping/UV nodes here
+                nt.links.new(em_tex.outputs["Color"], emit.inputs["Color"])
+                used_em_tex = True
+
+        # If no emission map but 'useAlbedoIfNoMap' set, reuse the albedo color chain
+        if not used_em_tex and (em_flags & 2) != 0:
+            # Try to reuse the color going into BSDF Base Color.
+            # If you used mix_node earlier, connect its output; else connect BSDF Base Color directly.
+            if 'mix_node' in locals():
+                nt.links.new(mix_node.outputs["Color"], emit.inputs["Color"])
+            else:
+                # fallback: use the scalar base color already set on the BSDF
+                pass
+
+        # Combine with the BSDF: Add Shader
+        out = nt.nodes.get("Material Output")
+        add = nt.nodes.new("ShaderNodeAddShader")
+
+        # The default node setup connects BSDF -> Output.Surf; break and rewire:
+        for link in list(nt.links):
+            if link.to_node == out and link.to_socket.name == "Surface":
+                nt.links.remove(link)
+
+        nt.links.new(bsdf.outputs["BSDF"], add.inputs[0])
+        nt.links.new(emit.outputs["Emission"], add.inputs[1])
+        nt.links.new(add.outputs["Shader"], out.inputs["Surface"])
 
     if len(obj.data.materials) == 0:
         obj.data.materials.append(mat)
